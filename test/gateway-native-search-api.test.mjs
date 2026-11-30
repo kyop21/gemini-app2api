@@ -50,6 +50,7 @@ const frame = ({
   tool = "google",
   complete = true,
   mode = 3,
+  thinking = 2,
   id = "synthetic-response",
   modelExtra = [],
 } = {}) => ({
@@ -67,10 +68,14 @@ const frame = ({
             ...modelExtra,
           ]),
         ),
-        ...(mode === 3 ? [str(30, "Used 4 Neon High model")] : []),
+        ...(mode === 3
+          ? [str(30, "Used 4 Neon High model")]
+          : mode === 1
+            ? [str(30, "Used 4 Hydrogen model")]
+            : []),
         v(9, Number(complete)),
         v(41, mode),
-        v(42, 2),
+        v(42, thinking),
         ...(tool ? [m(8, m(2, Buffer.concat([str(1, tool), v(3, 4)])))] : []),
       ]),
     ),
@@ -218,7 +223,8 @@ test("native opt-in rejects mixed tools/history, invalid modes/types and oversiz
   for (const extra of [
     { native_search: "true" },
     { model: "gemini-flash-lite" },
-    { model: "gemini-hydrogen" },
+    { model: "gemini-carbon" },
+    { model: "gemini-hydrogen", thinking_level: 4 },
     { thinking_level: 1 },
     { tool_choice: "none" },
     { parallel_tool_calls: false },
@@ -730,6 +736,31 @@ test("decoder-through-HTTP deny-wins blocks citation when forceAccount webSource
         const completed = eventsOut.at(-1);
         assert.deepEqual(completed.response.native_search.sources, [{ url: "https://docs.example.org/public", title: "Public Doc" }]);
       }
+    }
+  }
+});
+
+test("gemini-hydrogen native_search works across Chat and Responses with thinking levels 2 and 0->1 promotion", async (t) => {
+  for (const [effort, reqLevel, resolvedLevel] of [["medium", 2, 2], ["none", 0, 1]]) {
+    for (const kind of ["chat", "responses"]) {
+      const f = await setup(t, [
+        frame({ text: "Hydrogen search answer", mode: 1, thinking: resolvedLevel }),
+        end,
+      ]);
+      const payload = kind === "chat"
+        ? { model: "gemini-hydrogen", native_search: true, reasoning_effort: effort, messages: [{ role: "user", content: "Latest release?" }] }
+        : { model: "gemini-hydrogen", native_search: true, reasoning: { effort }, input: "Latest release?" };
+      const res = await f.request(kind, payload);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("x-native-mode"), "1");
+      assert.equal(res.headers.get("x-requested-thinking-level"), String(reqLevel));
+      assert.equal(res.headers.get("x-thinking-level"), String(resolvedLevel));
+      const data = await res.json();
+      assert.equal(data.model, "gemini-hydrogen");
+      assert.equal(data.native_search.googleToolReported, true);
+      assert.equal(f.seen.at(-1).modeCategory, 1);
+      assert.equal(f.seen.at(-1).thinkingLevel, reqLevel);
+      assert.equal(f.seen.at(-1).allowNativeTools, true);
     }
   }
 });

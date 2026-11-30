@@ -370,7 +370,10 @@ export function normalizeChatRequest(payload, { allowAutoModel = false, maxImage
   const resolved = settings(payload, { allowAutoModel });
   const response_format = normalizeChatResponseFormat(payload.response_format);
   if (resolved.native_search) {
-    if (resolved.model !== 'gemini-neon' || resolved.thinking_level !== 2) fail('UNSUPPORTED_NATIVE_SEARCH_MODE');
+    const nativeSearchAllowed =
+      (resolved.model === 'gemini-neon' && resolved.thinking_level === 2) ||
+      (resolved.model === 'gemini-hydrogen' && (resolved.thinking_level === 0 || resolved.thinking_level === 1 || resolved.thinking_level === 2));
+    if (!nativeSearchAllowed) fail('UNSUPPORTED_NATIVE_SEARCH_MODE');
     if (response_format) fail('NATIVE_SEARCH_RESPONSE_FORMAT_CONFLICT');
     if ((payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.length)) || (payload.tool_choice !== undefined && payload.tool_choice !== 'auto') || payload.parallel_tool_calls !== undefined) fail('NATIVE_SEARCH_TOOL_CONFLICT');
     if (Array.isArray(payload.messages) && payload.messages.some(message => message?.role === 'tool' || message?.tool_calls !== undefined || message?.tool_call_id !== undefined)) fail('NATIVE_SEARCH_TOOL_HISTORY_UNSUPPORTED');

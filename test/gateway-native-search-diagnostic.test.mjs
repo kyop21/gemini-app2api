@@ -33,7 +33,11 @@ const textFrame = (text = "Synthetic answer", mode = 3, thinking = 2) =>
             m(2, m(1, Buffer.from(text))),
           ]),
         ),
-        ...(mode === 3 ? [m(30, Buffer.from("Used 4 Neon High model"))] : []),
+        ...(mode === 3
+          ? [m(30, Buffer.from("Used 4 Neon High model"))]
+          : mode === 1
+            ? [m(30, Buffer.from("Used 4 Hydrogen model"))]
+            : []),
         v(9, 1),
         v(11, 0),
         v(31, 0),
@@ -418,5 +422,64 @@ test("precondition and credential failures stop the diagnostic round", async () 
     assert.equal(report.stopRound, true);
     assert.equal(opened, false);
     assert.deepEqual(report.citations, []);
+  }
+});
+
+test("native-search diagnostic supports gemini-hydrogen across thinking levels 0/1/2 and upstream 0->1 promotion", async () => {
+  const okLevel2 = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: (_token, options) => {
+      assert.equal(options.modeCategory, 1);
+      assert.equal(options.thinkingLevel, 2);
+      return synthetic([{ type: "frame", bytes: textFrame("hydrogen answer", 1, 2) }, { type: "end", httpStatus: 200, grpcStatus: 0 }]);
+    },
+    query: "Synthetic hydrogen search",
+    model: "gemini-hydrogen",
+    thinkingLevel: 2,
+    allowNativeTools: true,
+  });
+  assert.equal(okLevel2.ok, true);
+  assert.equal(okLevel2.requestedModel, "gemini-hydrogen");
+  assert.equal(okLevel2.resolvedModeCategory, 1);
+  assert.equal(okLevel2.thinkingLevel, 2);
+
+  const okPromoted = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: (_token, options) => {
+      assert.equal(options.modeCategory, 1);
+      assert.equal(options.thinkingLevel, 0);
+      return synthetic([{ type: "frame", bytes: textFrame("hydrogen fast answer", 1, 1) }, { type: "end", httpStatus: 200, grpcStatus: 0 }]);
+    },
+    query: "Synthetic hydrogen search fast",
+    model: "gemini-hydrogen",
+    thinkingLevel: 0,
+    allowNativeTools: true,
+  });
+  assert.equal(okPromoted.ok, true);
+  assert.equal(okPromoted.requestedThinkingLevel, 0);
+  assert.equal(okPromoted.thinkingLevel, 1);
+
+  const mismatch = await runNativeSearchDiagnostic({
+    getAccessToken: async () => "token",
+    openTurn: () => synthetic([{ type: "frame", bytes: textFrame("wrong level", 1, 2) }, { type: "end", httpStatus: 200, grpcStatus: 0 }]),
+    query: "Synthetic hydrogen mismatch",
+    model: "gemini-hydrogen",
+    thinkingLevel: 0,
+    allowNativeTools: true,
+  });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.errorCode, "NATIVE_THINKING_MISMATCH");
+
+  for (const badModel of ["gemini-flash-lite", "gemini-carbon"]) {
+    const invalid = await runNativeSearchDiagnostic({
+      getAccessToken: async () => "token",
+      openTurn: () => synthetic([]),
+      query: "Synthetic unsupported model",
+      model: badModel,
+      thinkingLevel: 2,
+      allowNativeTools: true,
+    });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.errorCode, "INVALID_DIAGNOSTIC_INPUT");
   }
 });

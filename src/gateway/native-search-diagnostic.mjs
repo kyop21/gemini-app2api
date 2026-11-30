@@ -1,6 +1,7 @@
 import { TextDecoder } from "node:util";
 import { parse } from "../../native-wire/protobuf.mjs";
 import { NativeDirectProvider } from "../native-provider.mjs";
+import { MODEL_MODES } from "../openai-contract.mjs";
 import { decodeNativeSearchMetadata } from "./native-search-metadata.mjs";
 
 const MAX_FRAMES = 4096;
@@ -55,11 +56,16 @@ export async function runNativeSearchDiagnostic({
   getAccessToken,
   openTurn,
   query,
+  model = "gemini-neon",
+  thinkingLevel = 2,
   signal,
   timeoutMs = 180000,
   allowNativeTools = false,
   timing,
 } = {}) {
+  const validMode =
+    (model === "gemini-neon" && thinkingLevel === 2) ||
+    (model === "gemini-hydrogen" && (thinkingLevel === 0 || thinkingLevel === 1 || thinkingLevel === 2));
   if (
     typeof getAccessToken !== "function" ||
     typeof openTurn !== "function" ||
@@ -67,6 +73,7 @@ export async function runNativeSearchDiagnostic({
     !query.trim() ||
     !validUtf8Query(query) ||
     Buffer.byteLength(query, "utf8") > 16 * 1024 ||
+    !validMode ||
     !Number.isInteger(timeoutMs) ||
     timeoutMs < 1 ||
     timeoutMs > 180000 ||
@@ -221,23 +228,29 @@ export async function runNativeSearchDiagnostic({
     const result = await provider.runTurn(
       "diagnostic",
       {
-        model: "gemini-neon",
+        model,
         messages: [{ role: "user", content: query }],
-        thinking_level: 2,
+        thinking_level: thinkingLevel,
       },
       () => {},
       { signal, ...(timing ? { timing } : {}) },
     );
-    if (result.resolvedModeCategory !== 3 || result.thinkingLevel !== 2)
+    const expectedMode = MODEL_MODES[model];
+    // Upstream promotes Hydrogen native_search thinking_level 0 to 1.
+    const thinkingOk =
+      model === "gemini-hydrogen" && thinkingLevel === 0
+        ? (result.thinkingLevel === 0 || result.thinkingLevel === 1)
+        : result.thinkingLevel === thinkingLevel;
+    if (result.resolvedModeCategory !== expectedMode || !thinkingOk)
       return fail("NATIVE_THINKING_MISMATCH");
     return {
       ok: true,
       answer: result.content,
       query,
-      requestedModel: "gemini-neon",
+      requestedModel: model,
       revisionCount: result.revisionCount,
       resolvedModeCategory: result.resolvedModeCategory,
-      requestedThinkingLevel: 2,
+      requestedThinkingLevel: thinkingLevel,
       thinkingLevel: result.thinkingLevel,
       nativeToolsRequested: allowNativeTools,
       searchExecuted: null,
