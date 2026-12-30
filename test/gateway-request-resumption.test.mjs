@@ -151,6 +151,20 @@ function wire() {
   res.setHeader = () => {}; res.writeHead = () => {}; res.end = bytes => { res.bytes = bytes; res.writableEnded = true; res.emit('finish'); };
   return { req, res };
 }
+it('an entry is settled and dropped under the scope it was stored with', async () => {
+  let scope = ['a']; const registry = new RequestResumption({ ttlMs: 20, ownerScope: owner => [owner, scope] });
+  const connection = wire(); let finish;
+  const request = { ...connection, owner: 'o', sessionId: 's', route: 'chat', body };
+  const work = registry.run(request, async (_req, res) => { await new Promise(resolve => { finish = resolve; }); res.writeHead(200); res.end('ok'); });
+  assert.equal(registry.has(request), true); assert.equal(registry.hasBodyCandidate(request), true);
+  connection.res.emit('close'); await work;
+  scope = [];
+  assert.equal(registry.has(request), false); assert.equal(registry.hasBodyCandidate(request), false);
+  finish(); await until(() => registry.size === 0);
+  assert.equal(registry.snapshot().retainedBytes, 0);
+  scope = ['a'];
+  assert.equal(registry.has(request), false); assert.equal(registry.hasBodyCandidate(request), false);
+});
 it('RAM retention has TTL, capacity and byte bounds; closing clears retained results', async () => {
   const registry = new RequestResumption({ ttlMs: 20, maxEntries: 1, maxBytes: 16 });
   const first = wire(); let finish;

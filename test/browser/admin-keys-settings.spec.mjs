@@ -519,3 +519,180 @@ test("Prefix cache page shows live per-account counts, clears single account and
   await page.locator("#settings-prefix-cache-link").click();
   await expect(page.locator('[data-page="prefix-cache"]')).toBeVisible();
 });
+
+test("key account access: create, edit only changed fields, blocked warning, unknown ids and unavailable account list", async ({ page }) => {
+  const f = state.f;
+  const keys = [
+    { id: "key-open", label: "Open client", preview: "gsk_open", copyable: true, createdAt: 1, lastUsedAt: null, revokedAt: null, allowedAccountIds: null },
+    { id: "key-gone", label: "Stale client", preview: "gsk_gone", copyable: true, createdAt: 1, lastUsedAt: null, revokedAt: null, allowedAccountIds: ["acc-0", "acc-gone"] },
+  ];
+  const writes = [];
+  let accountsFail = false, patchError = null;
+  await page.route("**/admin/api/accounts", (r) => accountsFail
+    ? r.fulfill({ status: 503, json: { error: { code: "STATE_CLOSED" } } })
+    : r.continue());
+  await page.route("**/admin/api/keys", (r) => {
+    if (r.request().method() === "GET") return r.fulfill({ json: { keys } });
+    const data = r.request().postDataJSON();
+    writes.push(["POST", data]);
+    keys.push({ ...keys[0], id: "key-new", ...data });
+    return r.fulfill({ status: 201, json: { ...keys.at(-1), key: "gsk_synthetic_new" } });
+  });
+  await page.route("**/admin/api/keys/*", (r) => {
+    const data = r.request().postDataJSON();
+    writes.push([r.request().method(), data]);
+    if (patchError) return r.fulfill({ status: 400, json: { error: { code: patchError } } });
+    const key = keys.find((k) => r.request().url().endsWith(k.id));
+    return r.fulfill({ json: Object.assign(key, data) });
+  });
+  await login(page, f);
+  await route(page, "keys");
+  const access = (id) => page.locator(`[data-key-access="${id}"]`);
+  const edit = (id) => page.locator(`[data-action="edit-key"][data-id="${id}"]`);
+  const box = (id) => page.locator(`#key-accounts input[value="${id}"]`);
+  const label = f.store.data.accounts[0].label;
+  await expect(access("key-open")).toHaveText("All accounts");
+  await expect(access("key-gone")).toContainText(label);
+  await expect(access("key-gone")).toContainText("Unknown account (acc-gone)");
+
+  // Create: All accounts is the default; Selected with nothing ticked warns and stays [].
+  await page.locator("#create-key").click();
+  await expect(page.locator("#dialog-label")).toBeFocused();
+  await expect(page.locator("#key-access-all")).toBeChecked();
+  await expect(page.locator("#key-accounts")).toBeHidden();
+  await page.locator("#dialog-label").fill("Blocked client");
+  await page.getByRole("radio", { name: "Selected accounts only" }).check();
+  await expect(page.locator("#key-access-warning")).toBeVisible();
+  await box("acc-1").check();
+  await expect(page.locator("#key-access-warning")).toBeHidden();
+  await box("acc-1").uncheck();
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#created-key-secret")).toBeVisible();
+  expect(writes.pop()).toEqual(["POST", { label: "Blocked client", allowedAccountIds: [] }]);
+  await page.locator("#dialog-cancel").click();
+  await expect(access("key-new")).toHaveText("Blocked: no accounts allowed");
+
+  // Unchanged form: no request, focus returns to the opener.
+  await edit("key-gone").click();
+  await expect(box("acc-gone")).toBeChecked();
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  await expect(page.locator("#toast")).toContainText("No changes to save.");
+  await expect(edit("key-gone")).toBeFocused();
+  expect(writes).toEqual([]);
+
+  // Label only, then a rejected and a successful access change.
+  await edit("key-gone").click();
+  await page.locator("#dialog-label").fill("Renamed client");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(writes.pop()).toEqual(["PATCH", { label: "Renamed client" }]);
+  patchError = "UNKNOWN_ACCOUNT_IDS";
+  await edit("key-gone").click();
+  await box("acc-1").check();
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#dialog-error")).toContainText("no longer exist");
+  patchError = null;
+  await box("acc-gone").uncheck();
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(writes.pop()).toEqual(["PATCH", { allowedAccountIds: ["acc-0", "acc-1"] }]);
+  await expect(access("key-gone")).not.toContainText("Unknown");
+
+  // Dialog fits a phone in both themes.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await edit("key-gone").click();
+  expect(await page.locator("#action-dialog").evaluate((n) => n.scrollWidth <= n.clientWidth)).toBe(true);
+  await page.keyboard.press("Escape");
+  await page.locator("#theme-toggle").click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  // Account list unavailable: keys stay listed, access is locked, only the label is sent.
+  writes.length = 0;
+  accountsFail = true;
+  await route(page, "settings");
+  await route(page, "keys");
+  await expect(page.locator("#page-error")).toContainText("key access cannot be changed");
+  await edit("key-gone").click();
+  await expect(page.locator("#key-access-selected")).toBeDisabled();
+  await expect(page.locator("#key-access-locked")).toBeVisible();
+  await page.locator("#dialog-label").fill("Label only");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(writes).toEqual([["PATCH", { label: "Label only" }]]);
+  expect(f.seen).toHaveLength(0);
+});
+
+test("key edit re-reads the server: a change made elsewhere blocks the save and reopening shows it", async ({ page }) => {
+  const f = state.f;
+  const writes = [];
+  page.on("request", (r) => { if (r.method() === "PATCH") writes.push(r.postDataJSON()); });
+  await login(page, f);
+  await route(page, "keys");
+  const edit = page.locator(`[data-action="edit-key"][data-id="${f.key.id}"]`);
+  const box = (id) => page.locator(`#key-accounts input[value="${id}"]`);
+  const allowed = () => f.store.allowedAccountIdsForOwner(f.key.id);
+
+  await edit.click();
+  await expect(page.locator("#dialog-label")).toHaveAttribute("maxlength", "80");
+  await expect(page.locator("#key-access-all")).toBeChecked();
+  await page.locator("#dialog-label").fill("Stale rename");
+  f.store.updateKey(f.key.id, { allowedAccountIds: ["acc-1"] });
+  for (let i = 0; i < 2; i++) {
+    await page.locator("#dialog-confirm").click();
+    await expect(page.locator("#dialog-error")).toContainText("changed or revoked elsewhere");
+    await expect(page.locator("#dialog-confirm")).toBeEnabled();
+  }
+  expect(writes).toEqual([]);
+  expect(allowed()).toEqual(["acc-1"]);
+  await page.locator("#dialog-cancel").click();
+  await expect(page.locator(`[data-key-access="${f.key.id}"]`)).toHaveText("Fixture 1");
+
+  await edit.click();
+  await expect(page.locator("#key-access-selected")).toBeChecked();
+  await expect(box("acc-1")).toBeChecked();
+  await box("acc-0").check();
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(writes).toEqual([{ allowedAccountIds: ["acc-0", "acc-1"] }]);
+  expect(allowed()).toEqual(["acc-0", "acc-1"]);
+
+  // Stored order is not a change; a revoked key is.
+  await expect(edit).toBeVisible();
+  await edit.click();
+  f.store.updateKey(f.key.id, { allowedAccountIds: ["acc-1", "acc-0"] });
+  await page.locator("#dialog-label").fill("Fresh rename");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  expect(writes.pop()).toEqual({ label: "Fresh rename" });
+  await edit.click();
+  writes.length = 0;
+  f.store.revokeKey(f.key.id);
+  await page.locator("#dialog-label").fill("Too late");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#dialog-error")).toContainText("changed or revoked elsewhere");
+  expect(writes).toEqual([]);
+  await page.locator("#dialog-cancel").click();
+  await expect(edit).toHaveCount(0);
+
+  // Demo mode uses the same check against its own data.
+  await page.goto(f.base + "/admin/?demo=1#keys");
+  await page.locator('[data-action="edit-key"][data-id="key_demo_client"]').click();
+  await page.locator("#dialog-label").fill("Demo rename");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#action-dialog")).toBeHidden();
+  await expect(page.locator('[data-page="keys"]')).toContainText("Demo rename");
+});
+
+test("creating a key while the account list is unavailable says it will use all accounts", async ({ page }) => {
+  const f = state.f;
+  await page.route("**/admin/api/accounts", (r) => r.fulfill({ status: 503, json: { error: { code: "STATE_CLOSED" } } }));
+  await login(page, f);
+  await route(page, "keys");
+  await page.locator("#create-key").click();
+  await expect(page.locator("#key-access-locked")).toContainText("this key will be allowed to use all accounts");
+  await page.locator("#dialog-label").fill("Open client");
+  await page.locator("#dialog-confirm").click();
+  await expect(page.locator("#created-key-secret")).toBeVisible();
+  expect(f.store.listKeys().at(-1)).toMatchObject({ label: "Open client", allowedAccountIds: null });
+});

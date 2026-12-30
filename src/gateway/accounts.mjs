@@ -661,6 +661,9 @@ export class Accounts {
     this.store.data.accounts = this.store.data.accounts.filter(
       (a) => a.id !== id,
     );
+    // An emptied list stays [] (deny all): dropping it would open the key to every account.
+    for (const key of this.store.data.keys)
+      if (key.allowedAccountIds) key.allowedAccountIds = key.allowedAccountIds.filter((a) => a !== id);
     this.access.delete(id);
     this.#clientInstanceIds.delete(id);
     this.store.save();

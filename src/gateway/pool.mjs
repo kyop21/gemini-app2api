@@ -217,6 +217,7 @@ export class AccountPool {
   #pacing = new Map();
   #tierCursors = new Map();
   #isAccountClearing;
+  #getOwnerAllowedAccountIds;
   constructor(accounts, {
     settings = () => ({ maxSessions: 256, sessionTtlMs: 3600000 }),
     now = Date.now, allowFailover = true, allowQuotaFailover = false,
@@ -233,7 +234,7 @@ export class AccountPool {
     downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
     downgradeBackoffJitter = DEFAULT_DOWNGRADE_BACKOFF_JITTER,
     random = Math.random,
-    routingAccountIds = null, isAccountClearing = null, onFailover = () => {}, onCapacityChange = () => {},
+    routingAccountIds = null, isAccountClearing = null, getOwnerAllowedAccountIds = () => null, onFailover = () => {}, onCapacityChange = () => {},
   } = {}) {
     this.accounts = accounts;
     this.settings = settings;
@@ -266,6 +267,7 @@ export class AccountPool {
     const ids = normalizeRoutingAccountIds(routingAccountIds);
     this.#routingAccountIds = ids === null ? null : new Set(ids);
     this.#isAccountClearing = typeof isAccountClearing === "function" ? isAccountClearing : () => false;
+    this.#getOwnerAllowedAccountIds = getOwnerAllowedAccountIds;
     this.#telemetry = new ModelTelemetry({ now: this.now });
     this.sessions = new Map();
     this.runtime = new Map();
@@ -321,6 +323,12 @@ export class AccountPool {
     this.#staticDowngradeBackoffRetries = Number.isInteger(value) && value >= 0 ? Math.min(MAX_DOWNGRADE_BACKOFF_RETRIES, value) : 0;
   }
   routingAllowed(id) { return this.#routingAccountIds === null || this.#routingAccountIds.has(id); }
+  // Deployment allowlist AND the API key's own list, read at decision time so a
+  // key update also reaches queued waiters and later retries.
+  accountAllowed(id, owner) {
+    const ownerIds = this.#getOwnerAllowedAccountIds(owner);
+    return this.routingAllowed(id) && (ownerIds === null || ownerIds.includes(id));
+  }
   routingPolicy() {
     return { mode: this.#routingAccountIds === null ? 'all_eligible_accounts' : 'account_allowlist', configuredAccountCount: this.#routingAccountIds?.size ?? null };
   }
@@ -376,9 +384,9 @@ export class AccountPool {
     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
     this.#pacing.clear();
   }
-  #isStructurallyEligible(account, model, { excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, publishedModel = null } = {}) {
+  #isStructurallyEligible(account, model, { owner = undefined, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, publishedModel = null } = {}) {
     return (
-      this.routingAllowed(account.id) &&
+      this.accountAllowed(account.id, owner) &&
       account.enabled &&
       account.status === "ready" &&
       modelRoutingAllowed(account, model) &&
@@ -415,7 +423,7 @@ export class AccountPool {
   // routing keys (no publishedModel) and all other capacity cases keep NO_AVAILABLE_ACCOUNTS.
   planRequiredFault(model, eligibility = undefined) {
     if (!eligibility || eligibility.publishedModel !== model) return null;
-    const ready = this.accounts.list().filter(a => this.routingAllowed(a.id) && a.enabled && a.status === "ready");
+    const ready = this.accounts.list().filter(a => this.accountAllowed(a.id, eligibility.owner) && a.enabled && a.status === "ready");
     if (!ready.length || !ready.some(a => isConfirmedFreeSubscription(a))) return null;
     if (ready.some(a => publishedModelRoutingAllowed(a, model))) return null;
     const err = fault("MODEL_REQUIRES_PAID_PLAN", 400);
@@ -648,14 +656,13 @@ export class AccountPool {
     } finally { this.#releaseAccount(accountId, stat); }
   }
   async run({ owner, sessionId, signal, model = "gemini-neon", reservation = null, deadlineAt = null, preferredAccountId = null, excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, excludeClearing = true, preferTierOrder = undefined, publishedModel = null }, execute) {
-    const eligibility = (excludeConfirmedFree || requireConfirmedHighResImageTier || excludeClearing === false || typeof publishedModel === "string")
-      ? {
-          ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
-          ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
-          ...(excludeClearing === false ? { excludeClearing: false } : {}),
-          ...(typeof publishedModel === "string" ? { publishedModel } : {}),
-        }
-      : undefined;
+    const eligibility = {
+      owner,
+      ...(excludeConfirmedFree ? { excludeConfirmedFree: true } : {}),
+      ...(requireConfirmedHighResImageTier ? { requireConfirmedHighResImageTier: true } : {}),
+      ...(excludeClearing === false ? { excludeClearing: false } : {}),
+      ...(typeof publishedModel === "string" ? { publishedModel } : {}),
+    };
     model = canonicalModel(model);
     const effectivePreferTierOrder =
       preferTierOrder !== undefined

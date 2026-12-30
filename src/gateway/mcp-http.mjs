@@ -118,6 +118,7 @@ export function createMcpHttpHandler({
       try {
         if (admission.enabled()) {
           admissionGrant = await admission.acquire({
+            owner,
             model: chatPayload.model ?? "gemini-neon",
             rawBytes: payloadBytes,
             req,
@@ -485,12 +486,13 @@ export function createMcpHttpHandler({
             };
           }
           if (name === "gemini_quota") {
+            const allowedIds = store.allowedAccountIdsForOwner(owner);
             const routableModels = protocol.NATIVE_MODELS.filter((id) =>
-              pool.hasEligibleAccount(id, { publishedModel: id }),
+              pool.hasEligibleAccount(id, { owner, publishedModel: id }),
             );
             const structuredContent = buildGatewayPoolQuotaSummary({
-              overviewData: overview(),
-              accountsList: accounts.list(),
+              overviewData: overview(owner),
+              accountsList: accounts.list().filter((a) => allowedIds === null || allowedIds.includes(a.id)),
               routableModels,
             });
             const text = formatGatewayPoolQuotaText(structuredContent);

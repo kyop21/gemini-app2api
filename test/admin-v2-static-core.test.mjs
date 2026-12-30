@@ -146,6 +146,30 @@ test('demo API actions are synthetic and never call fetch', async () => {
   assert.equal(calls, 0);
 });
 
+test('demo keys support account access on create, edit and account removal', async () => {
+  const f = fixture(true);
+  const access = async id => plain((await f.api('/keys')).keys.find(k => k.id === id).allowedAccountIds);
+  const patch = (id, data) => f.api(`/keys/${id}`, { method: 'PATCH', data });
+  assert.deepEqual(await access('key_demo_automation'), ['acct_secondary', 'acct_reserve']);
+  assert.equal(await access('key_demo_client'), null);
+  const created = await f.api('/keys', { method: 'POST', data: { label: 'Limited', allowedAccountIds: ['acct_reserve'] } });
+  assert.deepEqual(plain(created.allowedAccountIds), ['acct_reserve']);
+  const renamed = await patch(created.id, { label: 'Renamed' });
+  assert.equal(renamed.label, 'Renamed');
+  assert.deepEqual(plain(renamed.allowedAccountIds), ['acct_reserve']);
+  assert.equal('secret' in renamed, false);
+  await assert.rejects(patch(created.id, {}), e => e.code === 'INVALID_KEY_UPDATE');
+  await assert.rejects(patch(created.id, { allowedAccountIds: ['nope'] }), e => e.code === 'UNKNOWN_ACCOUNT_IDS');
+  await assert.rejects(patch(created.id, { allowedAccountIds: 'acct_reserve' }), e => e.code === 'INVALID_ROUTING_ACCOUNT_IDS');
+  await assert.rejects(patch('key_demo_retired', { label: 'x' }), e => e.code === 'KEY_NOT_FOUND');
+  await f.api('/accounts/acct_reserve', { method: 'DELETE' });
+  assert.deepEqual(await access(created.id), []);
+  assert.deepEqual(await access('key_demo_automation'), ['acct_secondary']);
+  assert.equal(await access('key_demo_client'), null);
+  await patch(created.id, { allowedAccountIds: null });
+  assert.equal(await access(created.id), null);
+});
+
 test('demo bulk refresh is explicit synthetic work and network-free', async () => {
   let calls = 0;
   const f = fixture(true, () => { calls++; throw Error('Network forbidden'); });

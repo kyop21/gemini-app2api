@@ -697,3 +697,93 @@ test('request explorer filters (endpoint, prefixCache, 429/4xx/5xx, sort, label 
   assert.equal(f.formatResetCountdown('2026-12-23T00:00:30Z', now), '即將重置');
   assert.equal(f.formatResetCountdown('2026-12-22T23:59:00Z', now), '已過重置時間');
 });
+
+test('keys page shows all, selected, unknown and blocked account access as text', () => {
+  const f = fixture();
+  f.S.settings = {}; f.S.overview = { accounts: [] };
+  f.S.accounts = [{ id: 'acc_1', label: '<b>Work</b>' }, { id: 'acc_2', label: 'Home' }];
+  const shown = allowedAccountIds => {
+    f.S.keys = [{ id: 'key_1', label: 'Client', allowedAccountIds }];
+    f.createdTexts.length = 0; f.keysPage();
+    return f.createdTexts;
+  };
+  assert.ok(shown(null).includes('All accounts'));
+  assert.ok(shown(undefined).includes('All accounts'));
+  const selected = shown(['acc_1', 'acc_gone']);
+  assert.ok(selected.includes('<b>Work</b>') && selected.includes('Unknown account (acc_gone)'));
+  assert.ok(!selected.includes('Home') && !selected.includes('All accounts'));
+  const blocked = shown([]);
+  assert.ok(blocked.includes('Blocked: no accounts allowed') && !blocked.includes('All accounts'));
+});
+
+test('key edits send changed fields only and never turn an empty selection into all accounts', () => {
+  const { keyChanges } = fixture();
+  const open = { label: 'Client', allowedAccountIds: null }, limited = { label: 'Client', allowedAccountIds: ['a', 'b'] };
+  const blocked = { label: 'Client', allowedAccountIds: [] };
+  for (const [key, label, access, expected] of [
+    [open, 'Client', null, {}],
+    [{ label: 'Client' }, 'Client', null, {}],
+    [open, 'New', null, { label: 'New' }],
+    [open, 'Client', [], { allowedAccountIds: [] }],
+    [limited, 'Client', ['b', 'a'], {}],
+    [limited, 'Client', ['a', 'c'], { allowedAccountIds: ['a', 'c'] }],
+    [limited, 'Client', ['a'], { allowedAccountIds: ['a'] }],
+    [limited, 'Client', [], { allowedAccountIds: [] }],
+    [limited, 'Client', null, { allowedAccountIds: null }],
+    [blocked, 'Client', [], {}],
+    [blocked, 'Client', null, { allowedAccountIds: null }],
+    // Access not editable (account list unavailable): never sent.
+    [limited, 'New', undefined, { label: 'New' }],
+    [open, 'Client', undefined, {}],
+  ]) assert.deepEqual(plain(keyChanges(key, label, access)), expected);
+});
+
+test('a key edit is refused when the key is gone or its access differs from what the dialog opened with', () => {
+  const { keyChangedElsewhere } = fixture();
+  const key = access => ({ id: 'k', label: 'Client', allowedAccountIds: access });
+  for (const [opened, current, changed] of [
+    [null, null, false], [undefined, null, false], [[], [], false], [['a', 'b'], ['b', 'a'], false],
+    [null, [], true], [[], null, true], [['a'], ['b'], true], [['a'], ['a', 'b'], true], [['a', 'b'], ['a'], true],
+  ]) assert.equal(keyChangedElsewhere(key(opened), [{ ...key(['z']), id: 'other' }, key(current)]), changed, JSON.stringify([opened, current]));
+  assert.equal(keyChangedElsewhere(key(null), [{ ...key(null), label: 'Renamed' }]), false);
+  assert.equal(keyChangedElsewhere(key(null), []), true);
+});
+
+test('key dialog text: changed-elsewhere error and the all-accounts notice in every language, and the server label limit', () => {
+  const f = fixture();
+  assert.match(source, /id: 'dialog-label', name: 'label', required: true, maxlength: '80', value: key\?\.label/);
+  f.S.keyAccounts = null;
+  const texts = open => { f.createdTexts.length = 0; open(); return f.createdTexts.join('\n'); };
+  const errors = new Set();
+  for (const [lang, all] of [['en', /this key will be allowed to use all accounts/], ['zh-HK', /此金鑰將可使用所有帳戶/], ['zh-CN', /此密钥将可使用所有账户/]]) {
+    f.S.lang = lang; f.applyPreferences();
+    for (const loading of [true, false]) {
+      f.S.loading = loading;
+      assert.match(texts(f.createKey), all);
+      assert.doesNotMatch(texts(() => f.editKey({ id: 'k', label: 'Client', allowedAccountIds: null })), all);
+    }
+    errors.add(f.safeError({ code: 'KEY_CHANGED_ELSEWHERE' }));
+  }
+  assert.equal(errors.size, 3);
+  for (const pattern of [/changed or revoked elsewhere/, /已在其他地方變更或撤銷/, /已在其他地方更改或撤销/]) assert.ok([...errors].some(text => pattern.test(text)));
+});
+
+test('keys route loads accounts and keeps the keys visible when the account list fails', async () => {
+  let accountsFail = false;
+  const accounts = [{ id: 'acc_1', label: 'Work' }];
+  const f = fixture(false, async url => {
+    if (url === '/admin/api/accounts' && accountsFail) return { ok: false, status: 503, json: async () => ({ error: { code: 'STATE_CLOSED' } }) };
+    const payload = { '/admin/api/overview': { accounts, requests: [], metrics: {}, settings: {} }, '/admin/api/accounts': { accounts }, '/admin/api/keys': { keys: [{ id: 'key_1', label: 'Client', allowedAccountIds: ['acc_1'] }] } }[url];
+    return { ok: true, status: 200, json: async () => payload };
+  });
+  f.S.authenticated = true; f.S.csrf = 'csrf'; f.S.route = 'keys';
+  await f.refresh();
+  assert.equal(f.S.keyAccounts.length, 1);
+  assert.equal(f.S.error, '');
+  accountsFail = true;
+  await f.refresh();
+  assert.equal(f.S.keyAccounts, null);
+  assert.equal(f.S.keys.length, 1);
+  assert.match(f.S.error, /key access cannot be changed.*STATE_CLOSED/);
+  f.expireSession();
+});

@@ -370,8 +370,8 @@ export function createAdminRouteHandler({
     if (p === "/admin/api/keys" && req.method === "POST") {
       const b = await readJson(req, 4096);
       if (req.aborted || res.destroyed) return;
-      only(b, ["label"]);
-      const key = store.createKey(b.label);
+      only(b, ["label", "allowedAccountIds"]);
+      const key = store.createKey(b.label, { allowedAccountIds: b.allowedAccountIds });
       auditEvent("key.created", key.id);
       return json(res, key, 201);
     }
@@ -385,6 +385,15 @@ export function createAdminRouteHandler({
       return json(res, revealed);
     }
     const key = p.match(/^\/admin\/api\/keys\/([a-zA-Z0-9_-]+)$/);
+    if (key && req.method === "PATCH") {
+      const b = await readJson(req, 4096);
+      if (req.aborted || res.destroyed) return;
+      only(b, ["label", "allowedAccountIds"]);
+      const updated = store.updateKey(key[1], b);
+      if (b.allowedAccountIds !== undefined) continuationCache.evictByOwner(updated.id);
+      auditEvent("key.updated", updated.id);
+      return json(res, updated);
+    }
     if (key && req.method === "DELETE") {
       store.revokeKey(key[1]);
       provider.sessions?.clear();
